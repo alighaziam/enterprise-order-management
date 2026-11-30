@@ -96,4 +96,49 @@ class ShipmentLabelCreationWorkerTest {
         assertThrows(IllegalStateException.class, () -> worker.processBatch(now));
         verify(commands, never()).markRetry(any(), anyString(), anyString(), any(Instant.class));
     }
+
+    @Test
+    void invalidCarrierReferenceIsNeverPersistedAndSchedulesSanitizedRetry() {
+        Instant now = Instant.now();
+        UUID shipmentId = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+        String workerId = UUID.randomUUID().toString();
+        ShipmentLabelCreationService commands = mock(ShipmentLabelCreationService.class);
+        CarrierGateway carrier = mock(CarrierGateway.class);
+        ShipmentEntity shipment = shipment(shipmentId, orderId, workerId, now);
+        when(commands.claimBatch(20, now)).thenReturn(List.of(shipment));
+        when(carrier.createShipmentReference(shipmentId, orderId, ADDRESS))
+                .thenReturn("provider-ref\nAuthorization: Bearer secret");
+        when(commands.markRetry(eq(shipmentId), eq(workerId), anyString(), any(Instant.class)))
+                .thenReturn(true);
+
+        ShipmentLabelCreationWorker worker = new ShipmentLabelCreationWorker(commands, carrier);
+
+        assertEquals(1, worker.processBatch(now));
+        verify(commands).markRetry(eq(shipmentId), eq(workerId),
+                eq("Carrier returned an invalid shipment reference; retry is scheduled."),
+                any(Instant.class));
+        verify(commands, never()).markCreated(any(), anyString(), anyString(), any(Instant.class));
+    }
+
+    @Test
+    void expiredLeaseAfterProviderSuccessDoesNotFinalizeOrScheduleRetry() {
+        Instant now = Instant.now();
+        UUID shipmentId = UUID.randomUUID();
+        UUID orderId = UUID.randomUUID();
+        String workerId = UUID.randomUUID().toString();
+        ShipmentLabelCreationService commands = mock(ShipmentLabelCreationService.class);
+        CarrierGateway carrier = mock(CarrierGateway.class);
+        ShipmentEntity shipment = shipment(shipmentId, orderId, workerId, now);
+        when(commands.claimBatch(20, now)).thenReturn(List.of(shipment));
+        when(carrier.createShipmentReference(shipmentId, orderId, ADDRESS)).thenReturn("carrier-ref-123");
+        when(commands.markCreated(eq(shipmentId), eq(workerId), eq("carrier-ref-123"), any(Instant.class)))
+                .thenReturn(false);
+
+        ShipmentLabelCreationWorker worker = new ShipmentLabelCreationWorker(commands, carrier);
+
+        assertEquals(0, worker.processBatch(now));
+        verify(commands).markCreated(eq(shipmentId), eq(workerId), eq("carrier-ref-123"), any(Instant.class));
+        verify(commands, never()).markRetry(any(), anyString(), anyString(), any(Instant.class));
+    }
 }
